@@ -1,0 +1,160 @@
+
+name: FraudGate CI/CD
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  ECR_REPOSITORY: fraudgate-api
+  ECS_CLUSTER: fraudgate-cluster
+  ECS_SERVICE: fraudgate-service
+  ECS_TASK_FAMILY: fraudgate-task
+  CONTAINER_NAME: fraudgate-api
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set image tag
+        run: echo "SHORT_SHA=${GITHUB_SHA::7}" >> $GITHUB_ENV
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            --build-arg BUILD_SHA=${SHORT_SHA} \
+            -t fraudgate-api:${SHORT_SHA} .
+
+      - name: Run container
+        run: |
+          docker run -d --name fraudgate-test \
+            -p 8000:8000 fraudgate-api:${SHORT_SHA}
+
+      - name: Health check
+        run: |
+          for i in {1..30}; do
+            if curl -fsS http://localhost:8000/health; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs fraudgate-test
+          exit 1
+
+      - name: Save image
+        run: docker save fraudgate-api:${SHORT_SHA} -o fraudgate-image.tar
+
+      - name: Upload image
+        uses: actions/upload-artifact@v4
+        with:
+          name: fraudgate-image
+          path: fraudgate-image.tar
+
+  push:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download image
+        uses: actions/download-artifact@v4
+        with:
+          name: fraudgate-image
+
+      - name: Load image
+        run: docker load -i fraudgate-image.tar
+
+      - name: Configure AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Set image variables
+        run: |
+          echo "SHORT_SHA=${GITHUB_SHA::7}" >> $GITHUB_ENV
+          echo "ECR_URI=${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com/fraudgate-api" >> $GITHUB_ENV
+
+      - name: Login to ECR
+        run: |
+          aws ecr get-login-password --region ${{ secrets.AWS_REGION }} | \
+          docker login --username AWS --password-stdin \
+          ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com
+
+      - name: Push image
+        run: |
+          docker tag fraudgate-api:${SHORT_SHA} ${ECR_URI}:${SHORT_SHA}
+          docker push ${ECR_URI}:${SHORT_SHA}
+
+  deploy:
+    needs: push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Set image variables
+        run: |
+          echo "SHORT_SHA=${GITHUB_SHA::7}" >> $GITHUB_ENV
+          echo "ECR_URI=${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com/fraudgate-api" >> $GITHUB_ENV
+
+      - name: Get task definition
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition fraudgate-task \
+            --query taskDefinition > task-definition.json
+
+      - name: Update task definition
+        run: |
+          jq --arg IMAGE "${ECR_URI}:${SHORT_SHA}" '
+            .containerDefinitions |= map(
+              if .name == "fraudgate-api" then .image = $IMAGE else . end
+            ) |
+            del(
+              .taskDefinitionArn,
+              .revision,
+              .status,
+              .requiresAttributes,
+              .compatibilities,
+              .registeredAt,
+              .registeredBy
+            )
+          ' task-definition.json > new-task-definition.json
+
+      - name: Register task definition
+        run: |
+          TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://new-task-definition.json \
+            --query taskDefinition.taskDefinitionArn \
+            --output text)
+          echo "TASK_DEF_ARN=$TASK_DEF_ARN" >> $GITHUB_ENV
+
+      - name: Update ECS service
+        run: |
+          aws ecs update-service \
+            --cluster fraudgate-cluster \
+            --service fraudgate-service \
+            --task-definition "$TASK_DEF_ARN" \
+            --desired-count 1
+
+      - name: Wait for deployment
+        run: |
+          aws ecs wait services-stable \
+            --cluster fraudgate-cluster \
+            --services fraudgate-service
+
+      - name: Verify deployment
+        run: |
+          aws ecs describe-services \
+            --cluster fraudgate-cluster \
+            --services fraudgate-service \
+            --query 'services[0].{desired:desiredCount,running:runningCount,taskDefinition:taskDefinition}'
+
